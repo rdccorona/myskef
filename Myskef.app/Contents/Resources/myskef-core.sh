@@ -15,7 +15,7 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.13.0"
+APP_VERSION="2.13.1"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
@@ -1451,10 +1451,17 @@ steam_game_exe() {
     for d in "$dir"/*_Data; do
         [ -d "$d" ] && [ -f "${d%_Data}.exe" ] && { echo "${d%_Data}.exe"; return 0; }
     done
-    # otherwise the biggest program near the top, skipping helpers and installers
-    find "$dir" -maxdepth 3 -iname '*.exe' ! -iname '*crash*' ! -iname '*unins*' ! -iname '*setup*' \
-        ! -iname '*redist*' ! -iname 'vc_*' ! -iname 'dxsetup*' ! -iname '*helper*' -print0 2>/dev/null |
-        xargs -0 ls -S 2>/dev/null | head -n1
+    # otherwise the biggest program, skipping helpers and installers. Unreal
+    # Engine games keep the real program in <Game>/Binaries/Win64/, four folders
+    # down (Persona 3 Reload: P3R/P3R/Binaries/Win64/P3R.exe), so look 6 deep, but
+    # not inside Unreal's own Engine folder or redistributable-installer folders.
+    local rel
+    rel=$(cd "$dir" 2>/dev/null && find . -maxdepth 6 \
+            \( -ipath './Engine' -o -ipath './_CommonRedist' -o -ipath '*/redist' -o -ipath '*/redistributables' \) -prune -o \
+            -iname '*.exe' ! -iname '*crash*' ! -iname '*unins*' ! -iname '*setup*' \
+            ! -iname '*redist*' ! -iname 'vc_*' ! -iname 'dxsetup*' ! -iname '*helper*' -print0 2>/dev/null |
+          xargs -0 ls -S 2>/dev/null | head -n1)
+    [ -n "$rel" ] && echo "$dir/${rel#./}"
 }
 
 # Steam games on DXVK are started by Steam as usual. On DXMT or Wine built-in,
@@ -1463,7 +1470,12 @@ steam_game_exe() {
 cli_steam_play() {  # cli_steam_play <appid>
     local id="$1" gfx exe dir i
     gfx=$(game_gfx "steam:$id")
-    if [ "$gfx" = "d3dmetal" ]; then cli_steam_play_d3dmetal "$id"; return; fi
+    if [ "$gfx" = "d3dmetal" ]; then
+        # D3DMetal's older Wine (7.7) crashes with today's Steam client, so Steam
+        # games can't use it; Steam starts the game with DXVK instead.
+        echo "STATUS: D3DMetal can't run Steam games (Steam crashes on its older Wine), so this game uses DXVK. Change it in Game settings."
+        gfx=dxvk
+    fi
     if [ "$gfx" = "dxvk" ]; then
         # No extra options here: Steam would ask for permission in a window that
         # can stay hidden, and the game would never start. Options for games that

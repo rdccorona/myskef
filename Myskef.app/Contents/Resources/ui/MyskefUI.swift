@@ -109,8 +109,8 @@ struct GraphicsModeInfo: Identifiable {
         GraphicsModeInfo(
             id: "d3dmetal", name: "D3DMetal", route: "DirectX 11/12 → Metal (Apple)",
             summary: "Apple's own translator, from its Game Porting Toolkit. Often the fastest for big 3D games, and the only option here for DirectX 12.",
-            bestFor: "Demanding 3D games limited by graphics (like Raft) and DirectX 12 games.",
-            watchOut: "Per game only. It brings its own older Wine and a separate Windows setup: a 230 MB download, plus a second copy of Steam for Steam games. Apple's licence applies."),
+            bestFor: "Demanding 3D games limited by graphics, and DirectX 12 games, from Epic or run as programs.",
+            watchOut: "Per game, and not for Steam games: today's Steam crashes on the older Wine it needs. It also uses a separate Windows setup (a 230 MB download). Apple's licence applies."),
         GraphicsModeInfo(
             id: "wined3d", name: "Wine built-in", route: "DirectX → OpenGL",
             summary: "Wine's own translator.",
@@ -2165,7 +2165,9 @@ struct GameSettingsSheet: View {
                         Text("Default (\(globalName))").tag("default")
                         Text("DXMT: DirectX → Metal (fastest, experimental)").tag("dxmt")
                         Text("DXVK: DirectX → Vulkan → Metal (most tested)").tag("dxvk")
-                        Text("D3DMetal: Apple's own DirectX → Metal (best for 3D games)").tag("d3dmetal")
+                        if game.source != .steam {
+                            Text("D3DMetal: Apple's own DirectX → Metal (best for 3D games)").tag("d3dmetal")
+                        }
                         Text("Wine built-in").tag("wined3d")
                     }
                     .labelsHidden()
@@ -2174,7 +2176,7 @@ struct GameSettingsSheet: View {
                         GraphicsModeCard(info: info, compact: true)
                     }
                     Text(game.source == .steam
-                         ? "DXVK: Steam starts the game as usual. DXMT or Wine built-in: Myskef starts the game itself while Steam runs in the background. If the game crashes or looks wrong, switch back to DXVK."
+                         ? "DXVK: Steam starts the game as usual. DXMT or Wine built-in: Myskef starts the game itself while Steam runs in the background. If the game crashes, looks wrong, or says “Failed to load SteamAPI”, switch back to DXVK: some games (often ones with copy protection) only work when Steam starts them."
                          : "If the game crashes or looks wrong, switch back to DXVK. More in the Guide page.")
                         .font(.caption).foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2243,6 +2245,8 @@ struct GameSettingsSheet: View {
         .onAppear {
             gfx = model.status["GAME_\(game.id)_GFX"] ?? "default"
             if !["default", "dxmt", "dxvk", "wined3d", "d3dmetal"].contains(gfx) { gfx = "default" }
+            // D3DMetal can't run Steam games (Steam crashes on its older Wine)
+            if game.source == .steam && gfx == "d3dmetal" { gfx = "default" }
             args = model.status["GAME_\(game.id)_ARGS"] ?? ""
             display = model.status["GAME_\(game.id)_DISPLAY"] ?? "default"
             if !["default", "borderless", "window", "fullscreen"].contains(display) { display = "default" }
@@ -2787,6 +2791,7 @@ struct GuideView: View {
 
                 GuideSection(icon: "wrench.and.screwdriver.fill", title: "If something goes wrong") {
                     GuideTerm(title: "A game won't start", text: "Look at the reason on its Play button and in the activity log (bottom of the sidebar, ⇧⌘L). Then try another graphics layer.")
+                    GuideTerm(title: "“Failed to load SteamAPI”", text: "The game only works when Steam starts it itself. Set it to DXVK in ⋯ → Game settings.")
                     GuideTerm(title: "“Epic isn't reachable”", text: "Your network is blocking or slowing Epic (common on school or public Wi-Fi, or with a VPN). Myskef starts the game offline instead; try another network for online features.")
                     GuideTerm(title: "Steam's window is black", text: "In the Steam page, switch Steam's drawing to Software and reopen Steam.")
                     GuideTerm(title: "Clicks don't work in a game", text: "Settings → Update engine. Newer Wine versions fix this for Unity games.")

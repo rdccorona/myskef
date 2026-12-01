@@ -844,11 +844,14 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         return byID.values.sorted { $0.title.lowercased() < $1.title.lowercased() }
     }
     /// Saves a game's own graphics layer and launch options.
-    func setGame(_ g: Game, gfx: String, args: String) {
-        let gfxKey = "GAME_\(g.id)_GFX", argsKey = "GAME_\(g.id)_ARGS"
+    func setGame(_ g: Game, gfx: String, args: String, display: String = "default") {
+        let gfxKey = "GAME_\(g.id)_GFX", argsKey = "GAME_\(g.id)_ARGS", displayKey = "GAME_\(g.id)_DISPLAY"
         status[gfxKey] = gfx
         status[argsKey] = args
-        let saveArgs: () -> Void = { [weak self] in self?.core(["set", argsKey, args]) }
+        status[displayKey] = display
+        let saveArgs: () -> Void = { [weak self] in
+            self?.core(["set", argsKey, args], done: { _ in self?.core(["set", displayKey, display]) })
+        }
         if gfx == "dxmt" && (status["dxmt"] ?? "no") == "no" {
             job("Installing DXMT for \(g.title)", ["set", gfxKey, gfx], onSuccess: saveArgs)
         } else if gfx == "d3dmetal" && (status["d3dmetal"] ?? "no") == "no" {
@@ -2121,6 +2124,20 @@ struct GameSettingsSheet: View {
     let game: Game
     @State private var gfx = "default"
     @State private var args = ""
+    @State private var display = "default"
+
+    /// Launch options Steam needs for the chosen display mode (Steam games on DXVK).
+    var steamDisplayOptions: String {
+        switch display {
+        case "borderless": return "-screen-fullscreen 1 -window-mode borderless"
+        case "window": return "-screen-fullscreen 0"
+        case "fullscreen": return "-screen-fullscreen 1 -window-mode exclusive"
+        default: return ""
+        }
+    }
+    var steamStartsIt: Bool {
+        game.source == .steam && (gfx == "dxvk" || (gfx == "default" && (model.status["graphics"] ?? "dxvk") == "dxvk"))
+    }
 
     var globalName: String {
         switch model.status["graphics"] ?? "dxvk" {
@@ -2170,6 +2187,34 @@ struct GameSettingsSheet: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
+                    Text("Display mode").font(.headline)
+                    Picker("", selection: $display) {
+                        Text("The game's own setting").tag("default")
+                        Text("Borderless window (recommended: switching apps works)").tag("borderless")
+                        Text("Normal window").tag("window")
+                        Text("Fullscreen").tag("fullscreen")
+                    }
+                    .labelsHidden()
+                    Text("Fullscreen Windows games often come back with grey areas or black edges after you switch apps. Borderless or a window avoids that. Works for Unity games (like BTD6 and Raft); for others, pick the mode in the game's own settings.")
+                        .font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if steamStartsIt && !steamDisplayOptions.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(steamDisplayOptions)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            Button("Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(steamDisplayOptions, forType: .string)
+                            }
+                            .buttonStyle(GlassButtonStyle())
+                        }
+                        Text("Steam starts this game, so paste this into Steam: right-click the game → Properties → Launch Options (next to anything already there).")
+                            .font(.caption).foregroundColor(Theme.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Launch options").font(.headline)
                     TextField("e.g. -force-vulkan", text: $args)
                         .textFieldStyle(.roundedBorder)
@@ -2186,7 +2231,7 @@ struct GameSettingsSheet: View {
                 Button("Cancel") { model.settingsGame = nil }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    model.setGame(game, gfx: gfx, args: args.trimmingCharacters(in: .whitespaces))
+                    model.setGame(game, gfx: gfx, args: args.trimmingCharacters(in: .whitespaces), display: display)
                     model.settingsGame = nil
                 }
                 .buttonStyle(GlowButtonStyle())
@@ -2197,8 +2242,10 @@ struct GameSettingsSheet: View {
         .frame(width: 500)
         .onAppear {
             gfx = model.status["GAME_\(game.id)_GFX"] ?? "default"
-            if !["default", "dxmt", "dxvk", "wined3d"].contains(gfx) { gfx = "default" }
+            if !["default", "dxmt", "dxvk", "wined3d", "d3dmetal"].contains(gfx) { gfx = "default" }
             args = model.status["GAME_\(game.id)_ARGS"] ?? ""
+            display = model.status["GAME_\(game.id)_DISPLAY"] ?? "default"
+            if !["default", "borderless", "window", "fullscreen"].contains(display) { display = "default" }
         }
     }
 }
@@ -2347,10 +2394,20 @@ struct SettingsView: View {
             }
 
             Section("Responsiveness") {
-                ExplainedToggle(title: "Low input delay",
-                                text: "Stops games preparing frames ahead of time, so your clicks show up sooner.",
-                                isOn: Binding(get: { model.status["low_latency"] != "off" },
-                                              set: { model.set("LOW_LATENCY", $0 ? "on" : "off") }))
+                Picker(selection: Binding(
+                    get: { model.status["low_latency"] ?? "balanced" },
+                    set: { model.set("LOW_LATENCY", $0) })) {
+                    Text("Balanced (recommended)").tag("balanced")
+                    Text("Lowest").tag("lowest")
+                    Text("Off").tag("off")
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Input delay")
+                        Text("How many frames a game may prepare ahead. Lowest makes clicks show up soonest but can stutter in busy games like BTD6; Balanced keeps most of the gain without that.")
+                            .font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 ExplainedToggle(title: "Force VSync off",
                                 text: "Shows each frame right away instead of waiting for the screen. Lowest delay, but you may see tearing lines.",
                                 isOn: Binding(get: { model.status["vsync"] == "off" },
@@ -2710,7 +2767,8 @@ struct GuideView: View {
                 GuideSection(icon: "slider.horizontal.3", title: "The settings, in plain words") {
                     GuideTerm(title: "FPS counter", text: "Shows frames per second in the corner of the game. Higher is smoother.")
                     GuideTerm(title: "Frame-rate cap", text: "Stops the game going above 30 or 60 FPS. Keeps a MacBook cooler, so it doesn't slow itself down in long sessions.")
-                    GuideTerm(title: "Low input delay", text: "Stops games preparing frames ahead of time, so clicks show up sooner.")
+                    GuideTerm(title: "Input delay", text: "How many frames a game may prepare ahead. Balanced (default) makes clicks show up sooner without stutter; Lowest is the most responsive but can stutter in busy games.")
+                    GuideTerm(title: "Display mode (per game)", text: "In a game's ⋯ → Game settings. Borderless or Window avoids the grey areas and black edges that fullscreen games often show after you switch apps.")
                     GuideTerm(title: "Force VSync off", text: "Shows each frame immediately instead of waiting for the screen. Lowest delay, but you may see tearing lines.")
                     GuideTerm(title: "Unity games' own log off", text: "Unity games (BTD6, Raft…) can write thousands of warnings to a file. Skipping that keeps long sessions smoother.")
                     GuideTerm(title: "Close Steam for Epic games", text: "Steam's window is a full web browser. If it's only sitting in the background, Myskef closes it when you start an Epic game, so the game gets that memory.")

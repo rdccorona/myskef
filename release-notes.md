@@ -1,5 +1,3 @@
-- **Fixed: Steam games (like Raft) sometimes not starting.** Myskef no longer passes extra options through Steam's launch command, which could make Steam wait for a hidden "allow these options?" prompt. Launch options for games Steam starts go in Steam: right-click the game → Properties → Launch Options.
-- **D3DMetal for Steam games** now starts the game directly (like DXMT), so its launch options always apply.
-- **More accurate Play button:** "Running" now means the game itself is running, not just Steam. If a game never opens, you'll see "Didn't start" instead of a wrong "Running".
-- **Less stutter:** DXVK keeps its shader cache in one place, so shaders compiled once are reused every session.
-- **Lighter logging:** what Steam and games print goes to separate files (logs/programs), keeping Myskef's log small and fast.
+- **New: Display mode per game** (⋯ → Game settings): The game's own setting, Borderless window, Normal window or Fullscreen. Fullscreen Windows games often come back with grey areas or black edges after you switch apps; Borderless avoids that. Myskef adds the right options to Unity games like BTD6 and Raft by itself (for Steam games on DXVK it shows what to paste into Steam, with a Copy button).
+- **Input delay now has three levels:** Balanced (new default, 2 frames), Lowest (1 frame, the old "on") and Off. Lowest could make busy games like BTD6 stutter, for example when moving the cursor; Balanced keeps most of the responsiveness without that.
+- **Fixed:** a game set to D3DMetal showed "Default" in Game settings, and saving reset it.

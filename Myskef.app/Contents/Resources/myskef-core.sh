@@ -15,7 +15,7 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.12.4"
+APP_VERSION="2.13.0"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
@@ -191,10 +191,16 @@ perf_env() {
     local conf="$SUPPORT/dxvk.conf"
     {
         echo "# written by Myskef; changed in Settings → Performance"
-        if [ "$(get_config LOW_LATENCY)" != "off" ]; then
-            echo "dxgi.maxFrameLatency = 1"
-            echo "d3d9.maxFrameLatency = 1"
-        fi
+        # off: the game's own default (up to 3 frames ahead)
+        # balanced (default): 2 frames — less delay, but the processor and the
+        #   graphics chip can still work in parallel, so busy games don't stutter
+        # lowest (old "on"): 1 frame — least delay, can stutter in games that
+        #   are heavy on the processor (e.g. BTD6 in late rounds)
+        case "$(get_config LOW_LATENCY)" in
+            off) ;;
+            lowest|on) echo "dxgi.maxFrameLatency = 1"; echo "d3d9.maxFrameLatency = 1" ;;
+            *)         echo "dxgi.maxFrameLatency = 2"; echo "d3d9.maxFrameLatency = 2" ;;
+        esac
         if [ "$(get_config VSYNC)" = "off" ]; then
             echo "dxgi.syncInterval = 0"
             echo "d3d9.presentInterval = 0"
@@ -862,7 +868,11 @@ cli_status() {
     case "$(get_config FPS_CAP)" in 30|60) echo "fps_cap=$(get_config FPS_CAP)" ;; *) echo "fps_cap=off" ;; esac
     [ "$(get_config DEBUG)" = "on" ] && echo "debug=on" || echo "debug=off"
     [ "$(get_config FAST_SUBMIT)" = "off" ] && echo "fast_submit=off" || echo "fast_submit=on"
-    [ "$(get_config LOW_LATENCY)" = "off" ] && echo "low_latency=off" || echo "low_latency=on"
+    case "$(get_config LOW_LATENCY)" in
+        off) echo "low_latency=off" ;;
+        lowest|on) echo "low_latency=lowest" ;;
+        *) echo "low_latency=balanced" ;;
+    esac
     [ "$(get_config UNITY_NOLOG)" = "off" ] && echo "unity_nolog=off" || echo "unity_nolog=on"
     [ "$(get_config CLOSE_STEAM)" = "off" ] && echo "close_steam=off" || echo "close_steam=on"
     [ -n "$(gptk_wine)" ] && echo "d3dmetal=yes" || echo "d3dmetal=no"
@@ -915,6 +925,22 @@ close_idle_steam() {
     return 0
 }
 
+# Display mode for Unity games (BTD6, Raft…). Fullscreen Windows games often
+# don't redraw at the right size after switching apps under Wine (grey areas,
+# black edges); a borderless or normal window doesn't have that problem.
+display_args() {  # display_args <game folder> <game key, e.g. steam:648800> <launch options>
+    local dir="$1" mode args="${3:-}"
+    mode=$(get_config "GAME_${2}_DISPLAY")
+    [ -n "$dir" ] && [ -f "$dir/UnityPlayer.dll" ] || return 0
+    # options the player typed win
+    case " $args " in *" -screen-fullscreen "*|*" -window-mode "*|*" -popupwindow "*) return 0 ;; esac
+    case "$mode" in
+        borderless) echo "-screen-fullscreen 1 -window-mode borderless" ;;
+        window)     echo "-screen-fullscreen 0" ;;
+        fullscreen) echo "-screen-fullscreen 1 -window-mode exclusive" ;;
+    esac
+}
+
 cli_play() {  # cli_play "<app name or title>" ["<display name>"]
     local app="$1" title="${2:-$1}" job
     ensure_ready || return 1
@@ -927,6 +953,8 @@ cli_play() {  # cli_play "<app name or title>" ["<display name>"]
     local gdir extra
     gdir=$(run_epic installed 2>/dev/null | awk -F'\t' -v a="$app" '$1 == "INSTALLED" && $2 == a { print $7; exit }')
     extra=$(unity_quiet_args "$gdir" "$MYSKEF_GAME_ARGS")
+    local disp; disp=$(display_args "$gdir" "$app" "$MYSKEF_GAME_ARGS")
+    [ -n "$disp" ] && extra="${extra:+$extra }$disp"
     [ -n "$extra" ] && { MYSKEF_GAME_ARGS="${MYSKEF_GAME_ARGS:+$MYSKEF_GAME_ARGS }$extra"; echo "game options: $MYSKEF_GAME_ARGS"; }
     export MYSKEF_GAME_ARGS
     job=$(epic_job launch "$app")
@@ -983,6 +1011,9 @@ cli_set() {  # cli_set KEY VALUE
             if [ "$2" = "d3dmetal" ]; then ensure_ready && use_gptk || return 1; fi
             set_config "$1" "$2"; echo "STATUS: Saved." ;;
         GAME_*_ARGS) set_config "$1" "$2"; echo "STATUS: Saved." ;;
+        GAME_*_DISPLAY)
+            case "$2" in default|borderless|window|fullscreen) set_config "$1" "$2"; echo "STATUS: Saved." ;;
+                *) echo "ERROR: unknown display mode $2"; return 1 ;; esac ;;
         *) echo "ERROR: unknown setting $1"; return 1 ;;
     esac
 }
@@ -1403,7 +1434,7 @@ cli_steam_play_d3dmetal() {  # cli_steam_play_d3dmetal <appid>
     [ -f "$gdir/steam_appid.txt" ] || echo "$id" > "$gdir/steam_appid.txt" 2>/dev/null
     export SteamAppId="$id" SteamGameId="$id" SteamOverlayGameId="$id"
     gargs=$(get_config "GAME_steam:${id}_ARGS")
-    gargs="${gargs:+$gargs }$(unity_quiet_args "$gdir" "$gargs")"
+    gargs="${gargs:+$gargs }$(unity_quiet_args "$gdir" "$gargs") $(display_args "$gdir" "steam:$id" "$gargs")"
     echo "STATUS: Starting the game with D3DMetal…"
     # shellcheck disable=SC2086
     (cd "$gdir" && launch_detached "$exe" $gargs)
@@ -1458,7 +1489,7 @@ cli_steam_play() {  # cli_steam_play <appid>
     echo "STATUS: Starting the game with $gfx…"
     # shellcheck disable=SC2086
     local sargs; sargs=$(get_config "GAME_steam:${id}_ARGS")
-    sargs="${sargs:+$sargs }$(unity_quiet_args "$dir" "$sargs")"
+    sargs="${sargs:+$sargs }$(unity_quiet_args "$dir" "$sargs") $(display_args "$dir" "steam:$id" "$sargs")"
     # shellcheck disable=SC2086
     (cd "$dir" && launch_detached "$exe" $sargs)
     sleep 8

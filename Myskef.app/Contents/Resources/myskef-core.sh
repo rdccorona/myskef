@@ -15,7 +15,7 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.13.2"
+APP_VERSION="2.13.3"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
@@ -1024,6 +1024,73 @@ cli_cancel_start() {
     echo "STATUS: Cancelled."
 }
 
+# Lag check: while a game runs, measures how much processor time the game and
+# Wine's server use with the cursor still, then while it moves. Spoken cues,
+# because the game covers Myskef's window. Tells apart "moving the cursor makes
+# Wine/the game work harder" from "the lag is frame timing".
+cpu_secs() {  # cpu_secs <pid...> -> total processor seconds used so far
+    [ $# -gt 0 ] || { echo 0; return; }
+    ps -o time= -p "$(IFS=,; echo "$*")" 2>/dev/null | awk '
+        { t=$1; d=0; if (index(t,"-")) { split(t,a,"-"); d=a[1]; t=a[2] }
+          n=split(t,p,":"); s=0; for (i=1;i<=n;i++) s=s*60+p[i]; sum+=s+d*86400 }
+        END { printf "%.2f", sum+0 }'
+}
+cli_lag_check() {  # cli_lag_check <game folder name> <game key>
+    local folder key f snap gpid wpids others
+    folder=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]'); key="${2:-}"
+    set +o pipefail
+    snap=$(ps -axo pid=,time=,command= | grep -v 'myskef-core.sh')
+    # the game: the Windows program in the game's folder that has used the most processor time
+    gpid=$(printf '%s\n' "$snap" | awk -v f="$folder" '{ c=tolower($0) }
+        f != "" && (index(c, "\\" f "\\") || index(c, "/" f "/")) && c ~ /\.exe/ { print $1, $2 }' |
+        while read -r p t; do echo "$(cpu_secs "$p") $p"; done | sort -rn | awk 'NR==1 { print $2 }')
+    if [ -z "$gpid" ]; then
+        echo "ERROR: The game doesn't seem to be running. Start it, then run the lag check while you play."
+        return 1
+    fi
+    wpids=$(pgrep -x wineserver | tr '\n' ' ')
+    others=$(printf '%s\n' "$snap" | awk -v g="$gpid" 'tolower($0) ~ /\.exe/ && $1 != g { printf "%s ", $1 }')
+    find_wine >/dev/null 2>&1
+    echo "lag check: game pid $gpid ($(ps -o command= -p "$gpid" | cut -c1-120))"
+    echo "lag check: Wine $(engine_version) · graphics $(game_gfx "$key") · display $(get_config "GAME_${key}_DISPLAY") · fps cap $(get_config FPS_CAP) · input delay $(get_config LOW_LATENCY) · $(sysctl -n hw.model 2>/dev/null) · macOS $(sw_vers -productVersion 2>/dev/null)"
+    echo "STATUS: Lag check: click into the game now. It starts in 6 seconds."
+    say "Lag check. Click into the game." 2>/dev/null &
+    sleep 6
+    local phase g0 w0 o0 g1 w1 o1 secs=8 gs gm ws wm os om
+    for phase in still move; do
+        if [ "$phase" = still ]; then
+            echo "STATUS: Lag check: keep the cursor still (8 seconds)…"; say "Keep the mouse still." 2>/dev/null
+        else
+            echo "STATUS: Lag check: move the cursor around over the game (8 seconds)…"; say "Now move the cursor around, all the time." 2>/dev/null
+        fi
+        sleep 1
+        g0=$(cpu_secs $gpid); w0=$(cpu_secs $wpids); o0=$(cpu_secs $others)
+        sleep "$secs"
+        g1=$(cpu_secs $gpid); w1=$(cpu_secs $wpids); o1=$(cpu_secs $others)
+        # percent of one processor core
+        local gp wp op
+        gp=$(awk -v a="$g0" -v b="$g1" -v s="$secs" 'BEGIN { printf "%d", (b-a)/s*100 }')
+        wp=$(awk -v a="$w0" -v b="$w1" -v s="$secs" 'BEGIN { printf "%d", (b-a)/s*100 }')
+        op=$(awk -v a="$o0" -v b="$o1" -v s="$secs" 'BEGIN { printf "%d", (b-a)/s*100 }')
+        echo "lag check ($phase): game ${gp}% · Wine server ${wp}% · other Windows programs ${op}% (100% = one processor core)"
+        if [ "$phase" = still ]; then gs=$gp; ws=$wp; os=$op; else gm=$gp; wm=$wp; om=$op; fi
+    done
+    say "Done." 2>/dev/null &
+    echo "LAGCHECK still game=$gs wine=$ws other=$os move game=$gm wine=$wm other=$om"
+    local verdict
+    if [ $((wm - ws)) -ge 15 ]; then
+        verdict="Moving the cursor makes Wine's server work much harder (${ws}% → ${wm}%). The slowdown is in how Wine passes mouse movement to the game."
+    elif [ $((gm - gs)) -ge 25 ]; then
+        verdict="Moving the cursor makes the game itself work much harder (${gs}% → ${gm}%). Wine turns each cursor movement into Windows messages inside the game, and that's what costs time."
+    elif [ "$gs" -ge 300 ]; then
+        verdict="The game is busy all the time (${gs}% with the cursor still, ${gm}% moving), so the cursor isn't what slows it down. It's simply heavy here: try an FPS cap of 60 and a lower resolution in the game."
+    else
+        verdict="Moving the cursor barely adds work (game ${gs}% → ${gm}%, Wine ${ws}% → ${wm}%). The lag is more likely frame timing than processing."
+    fi
+    echo "RESULT: $verdict"
+    echo "STATUS: Lag check done. Results are in the activity log."
+}
+
 cli_set() {  # cli_set KEY VALUE
     case "$1" in
         FPS_HUD|FPS_CAP|DEBUG|STEAM_RENDER|FAST_SUBMIT|AVX|LOW_LATENCY|VSYNC|UNITY_NOLOG|CLOSE_STEAM) set_config "$1" "$2"; echo "STATUS: Saved." ;;
@@ -1565,6 +1632,7 @@ if [ "$HEADLESS" = 1 ]; then
         winecfg)       { ensure_ready && launch_detached winecfg; } || rc=1 ;;
         open-c)        open "$BOTTLE/drive_c" 2>/dev/null || open "$BOTTLE" ;;
         cancel-start)  cli_cancel_start ;;
+        lag-check)     cli_lag_check "${1:-}" "${2:-}" || rc=1 ;;
         force-quit)    find_wine && WINEPREFIX="$BOTTLE" "$WINESERVER" -k 2>/dev/null; stop_gptk; pkill -f "legendary launch" 2>/dev/null; echo "STATUS: All Windows programs were closed." ;;
         fix-eos)       cli_fix_eos || rc=1 ;;
         steam-install) cli_steam_install || rc=1 ;;

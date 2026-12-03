@@ -264,6 +264,8 @@ launch)
     # Signing in to Epic before the game starts needs Epic's account server. When
     # it doesn't answer (some networks, VPNs, school Wi-Fi), legendary gives up and
     # the game never starts — so then the game is started offline instead.
+    # the game's own output goes to logs/programs/<game>.log (see myskef-gamewrap.sh)
+    wrap="/bin/bash $(printf '%q' "$(cd "$(dirname "$0")" && pwd)/myskef-gamewrap.sh")"
     online=1
     if ! curl -s -o /dev/null --connect-timeout 8 -m 15 "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/verify"; then
         echo "myskef: Epic's sign-in server isn't answering from this network — starting the game offline"
@@ -273,7 +275,7 @@ launch)
         out=$(mktemp "${TMPDIR:-/tmp}/myskef-launch.XXXXXX")
         # MYSKEF_GAME_ARGS: the game's launch options from Myskef (split on spaces)
         # shellcheck disable=SC2086
-        "$LGD" launch "$app" --wine "$WINE" --wine-prefix "$BOTTLE" ${MYSKEF_GAME_ARGS:-} 2>&1 | tee "$out"
+        "$LGD" launch "$app" --wrapper "$wrap" --wine "$WINE" --wine-prefix "$BOTTLE" ${MYSKEF_GAME_ARGS:-} 2>&1 | tee "$out"
         rc=${PIPESTATUS[0]}
         if [ "$rc" -ne 0 ] && ! grep -q "Launching $app" "$out" &&
            grep -qiE "timed out|timeout|ConnectionError|Max retries|NameResolution|Temporary failure|SSLError|Connection reset" "$out"; then
@@ -285,7 +287,7 @@ launch)
     fi
     echo "MYSKEF_OFFLINE_LAUNCH"
     # shellcheck disable=SC2086
-    exec "$LGD" launch "$app" --offline --wine "$WINE" --wine-prefix "$BOTTLE" ${MYSKEF_GAME_ARGS:-}
+    exec "$LGD" launch "$app" --offline --wrapper "$wrap" --wine "$WINE" --wine-prefix "$BOTTLE" ${MYSKEF_GAME_ARGS:-}
     ;;
 uninstall)
     [ -x "$LGD" ] || fail "legendary isn't set up."

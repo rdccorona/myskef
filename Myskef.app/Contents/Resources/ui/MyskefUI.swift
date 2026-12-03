@@ -797,6 +797,23 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         })
     }
 
+    /// Measures, while the game runs, how much extra work moving the cursor causes
+    /// (spoken cues tell the player when to keep still and when to move).
+    func lagCheck(_ g: Game) {
+        let path = g.path.isEmpty ? (installed.first { $0.id == g.id }?.path ?? "") : g.path
+        let folder = URL(fileURLWithPath: path).lastPathComponent
+        guard !path.isEmpty, !folder.isEmpty, folder != "/" else {
+            alert = "Myskef couldn't find where \(g.title) is installed."
+            return
+        }
+        var result = ""
+        job("Lag check (\(g.title))", ["lag-check", folder, g.id], onSuccess: { [weak self] in
+            self?.alert = "Lag check for \(g.title):\n\n\(result)\n\nThe numbers are in the activity log. Send them to whoever helps you with Myskef."
+        }, onLine: { l in
+            if l.hasPrefix("RESULT: ") { result = String(l.dropFirst(8)) }
+        })
+    }
+
     /// Clears a "didn't start" note (e.g. after looking at it).
     func dismissPlayState(_ g: Game) { playStates[g.id] = nil }
 
@@ -1798,6 +1815,9 @@ struct GameCard: View {
                 Menu {
                     Button("Play") { model.play(game) }
                     Button("Game settings…") { model.settingsGame = game }
+                    if model.playStates[game.id] == .running {
+                        Button("Check cursor lag…") { model.lagCheck(game) }
+                    }
                     if game.source == .steam {
                         Button("Open Steam") { model.openSteam() }
                         Button("Show files in Finder") {

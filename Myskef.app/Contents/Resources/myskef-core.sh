@@ -15,7 +15,7 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.13.1"
+APP_VERSION="2.13.2"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
@@ -980,6 +980,20 @@ cli_play() {  # cli_play "<app name or title>" ["<display name>"]
             seg="${new##*MYSKEF_OFFLINE_LAUNCH}"      # only what happened after switching to offline
         fi
         printf '%s' "$seg" | grep -q "Launching $app" && break
+        # Epic says there's a newer version: it won't start the old one
+        if printf '%s' "$seg" | grep -q "Game is out of date"; then
+            rm -f "$SUPPORT/legendary/installed.cache"   # so the Update badge shows
+            echo "NEEDS_UPDATE"
+            echo "ERROR: $title has a new version, and Epic only starts the latest one. Update it, then press Play."
+            return 1
+        fi
+        # any other error legendary reports, in its own words
+        local lerr
+        lerr=$(printf '%s' "$seg" | sed -n 's/^\[cli\] ERROR: //p' | head -n1)
+        if [ -n "$lerr" ]; then
+            echo "ERROR: Epic helper: $lerr"
+            return 1
+        fi
         if printf '%s' "$seg" | grep -qE "Failed to execute script|Traceback \(most recent"; then
             if [ "$offline" = 0 ]; then
                 # a sign-in timeout is followed by an offline start: give it a moment
@@ -992,6 +1006,22 @@ cli_play() {  # cli_play "<app name or title>" ["<display name>"]
         [ "$i" = 3 ] && [ "$offline" = 0 ] && echo "STATUS: Signing in to Epic…"
     done
     echo "STATUS: $title is starting. The first start after an update can take a minute."
+}
+
+# Cancel on the Play button: stops a game that's still starting (pressed by
+# mistake), together with what Myskef started for it: its own start-up steps,
+# the Epic helper (launch, or the update it was downloading first) and the
+# Windows programs it got to. A stopped download picks up where it left off.
+cli_cancel_start() {
+    pkill -f "myskef-core\.sh (play|steam-play) " 2>/dev/null
+    pkill -f "myskef-epic\.sh (launch|update|install) " 2>/dev/null
+    pkill -f "epic-launch\.command" 2>/dev/null
+    pkill -f "legendary/legendary .*(launch|update|install) " 2>/dev/null
+    sleep 1   # a game handed over just now is in Wine by then
+    find_wine && WINEPREFIX="$BOTTLE" "$WINESERVER" -k 2>/dev/null
+    stop_gptk
+    echo "$(date) myskef: the game start was cancelled" >> "$LOG"
+    echo "STATUS: Cancelled."
 }
 
 cli_set() {  # cli_set KEY VALUE
@@ -1534,6 +1564,7 @@ if [ "$HEADLESS" = 1 ]; then
         open-epic)     open_epic || rc=1 ;;
         winecfg)       { ensure_ready && launch_detached winecfg; } || rc=1 ;;
         open-c)        open "$BOTTLE/drive_c" 2>/dev/null || open "$BOTTLE" ;;
+        cancel-start)  cli_cancel_start ;;
         force-quit)    find_wine && WINEPREFIX="$BOTTLE" "$WINESERVER" -k 2>/dev/null; stop_gptk; pkill -f "legendary launch" 2>/dev/null; echo "STATUS: All Windows programs were closed." ;;
         fix-eos)       cli_fix_eos || rc=1 ;;
         steam-install) cli_steam_install || rc=1 ;;

@@ -288,6 +288,9 @@ final class Myskef: ObservableObject, @unchecked Sendable {
     @Published var gameRunning = false
     @Published var lastStarted: String? = nil
     @Published var playStates: [String: PlayState] = [:]
+    /// The game whose start was cancelled (its steps still finishing are ignored).
+    @Published var cancelledPlay: String? = nil
+    private var jobProcess: Process? = nil
     @Published var health = MacHealth()
     @Published var update: UpdateInfo? = nil
     @Published var updateDismissed = false
@@ -470,7 +473,8 @@ final class Myskef: ObservableObject, @unchecked Sendable {
 
     /// Runs `myskef-core.sh <args>`; calls `line` for each output line (on the
     /// main thread) and `done` with the exit status when it ends.
-    func core(_ args: [String], line: ((String) -> Void)? = nil, done: ((Int32) -> Void)? = nil) {
+    @discardableResult
+    func core(_ args: [String], line: ((String) -> Void)? = nil, done: ((Int32) -> Void)? = nil) -> Process? {
         let routine = Myskef.isRoutine(args)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -510,7 +514,9 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         } catch {
             appendLog("Couldn't start Myskef's core: \(error.localizedDescription)")
             done?(127)
+            return nil
         }
+        return p
     }
 
     private func appendLog(_ s: String, routine: Bool = false) { LogStore.shared.append(s, routine: routine) }
@@ -533,7 +539,7 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         task = RunningTask(title: title, detail: "Starting…")
         var errors: [String] = []
         var needLogin = false
-        core(args, line: { [weak self] l in
+        jobProcess = core(args, line: { [weak self] l in
             guard let self = self else { return }
             if l.hasPrefix("ERROR: ") { errors.append(String(l.dropFirst(7))) }
             if l == "NEED_LOGIN" { needLogin = true }
@@ -721,11 +727,12 @@ final class Myskef: ObservableObject, @unchecked Sendable {
 
     // MARK: actions
 
-    func play(_ g: Game) {
+    func play(_ g: Game, autoUpdated: Bool = false) {
         guard !busy else {
             alert = "Myskef is still busy with “\(task?.title ?? "something")”. Wait for it to finish first."
             return
         }
+        if cancelledPlay == g.id { cancelledPlay = nil }
         lastStarted = g.title
         lastPlayedID = g.id
         UserDefaults.standard.set(g.id, forKey: "lastPlayedID")
@@ -733,22 +740,60 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         for (id, st) in playStates where id != g.id && st != .running { playStates[id] = nil }
         playStates[g.id] = .starting("Getting ready…")
         trackedGame = g
+        var needsUpdate = false
         let args = g.source == .steam ? ["steam-play", g.appID] : ["play", g.id, g.title]
         job("Starting \(g.title)", args, onSuccess: { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.cancelledPlay != g.id else { return }
             self.gameRunning = true
             self.playStates[g.id] = .opening
             self.openingSince[g.id] = Date()
             self.pollRunning()
         }, onLine: { [weak self] l in
-            guard let self = self, l.hasPrefix("STATUS: ") else { return }
+            if l == "NEEDS_UPDATE" { needsUpdate = true }
+            guard let self = self, self.cancelledPlay != g.id, l.hasPrefix("STATUS: ") else { return }
             switch self.playStates[g.id] {
             case .starting(_)?, .failed(_)?:   // .failed: the retry after signing in to Epic
                 self.playStates[g.id] = .starting(String(l.dropFirst(8)))
             default: break
             }
         }, onFailure: { [weak self] why in
-            self?.playStates[g.id] = .failed(why)
+            guard let self = self, self.cancelledPlay != g.id else { return }
+            if needsUpdate && !autoUpdated {
+                // Epic only starts the newest version: update first, then play
+                self.playStates[g.id] = .starting("Updating to the new version first…")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self = self, self.cancelledPlay != g.id else { return }
+                    self.job("Updating \(g.title)", ["epic", "update", g.id], onSuccess: { [weak self] in
+                        self?.refresh()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                            guard let self = self, self.cancelledPlay != g.id else { return }
+                            self.play(g, autoUpdated: true)
+                        }
+                    }, onFailure: { [weak self] why in
+                        guard let self = self, self.cancelledPlay != g.id else { return }
+                        self.playStates[g.id] = .failed("The update didn't finish: \(why)")
+                    })
+                }
+            } else {
+                self.playStates[g.id] = .failed(why)
+            }
+        })
+    }
+
+    /// Cancel on the Play button: stops a game that's still starting (e.g. pressed
+    /// by mistake), including an update it was downloading first.
+    func cancelStart(_ g: Game) {
+        guard cancelledPlay != g.id else { return }
+        cancelledPlay = g.id
+        playStates[g.id] = .starting("Stopping…")
+        if let p = jobProcess, p.isRunning { p.terminate() }   // Myskef's own start-up steps
+        core(["cancel-start"], done: { [weak self] _ in
+            guard let self = self else { return }
+            self.playStates[g.id] = nil
+            self.openingSince[g.id] = nil
+            self.gameRunning = false
+            self.task = nil
+            self.refresh()
         })
     }
 
@@ -2948,14 +2993,20 @@ struct PlayButton: View {
     var body: some View {
         switch model.playStates[game.id] {
         case .starting(let detail)?:
-            StatusPill(color: Theme.orange, spinner: true, title: "Starting…", detail: detail, large: large)
-                .onTapGesture { model.showLog = true }
-                .help("Click to see the activity log")
+            HStack(spacing: 8) {
+                StatusPill(color: Theme.orange, spinner: true, title: "Starting…", detail: detail, large: large)
+                    .onTapGesture { model.showLog = true }
+                    .help("Click to see the activity log")
+                CancelStartButton(game: game, compact: compact)
+            }
         case .opening?:
-            StatusPill(color: Theme.orange, spinner: true, title: "Opening the game…",
-                       detail: "The window can take up to a minute", large: large)
-                .onTapGesture { model.showLog = true }
-                .help("Click to see the activity log")
+            HStack(spacing: 8) {
+                StatusPill(color: Theme.orange, spinner: true, title: "Opening the game…",
+                           detail: "The window can take up to a minute", large: large)
+                    .onTapGesture { model.showLog = true }
+                    .help("Click to see the activity log")
+                CancelStartButton(game: game, compact: compact)
+            }
         case .running?:
             HStack(spacing: 8) {
                 StatusPill(color: model.health.short == nil ? .green : Theme.orange, spinner: false, title: "Running",
@@ -2988,6 +3039,24 @@ struct PlayButton: View {
                 .buttonStyle(GlowButtonStyle(large: large))
                 .disabled(model.busy)
         }
+    }
+}
+
+/// Stops a game that's still starting.
+struct CancelStartButton: View {
+    @EnvironmentObject var model: Myskef
+    let game: Game
+    var compact = false
+
+    var body: some View {
+        Button { model.cancelStart(game) } label: {
+            if compact { Image(systemName: "xmark") } else { Label("Cancel", systemImage: "xmark") }
+        }
+        .buttonStyle(GlassButtonStyle())
+        .disabled(model.cancelledPlay == game.id)
+        .help(game.source == .steam
+              ? "Stop starting this game. Steam closes too, because Steam is the one starting it."
+              : "Stop starting this game (and the update, if one is downloading). A stopped download continues next time.")
     }
 }
 

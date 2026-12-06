@@ -15,7 +15,7 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.13.3"
+APP_VERSION="2.13.4"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
@@ -32,12 +32,41 @@ if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 5000000 ] &&
     mv -f "$LOG" "$LOG_DIR/myskef.previous.log" 2>/dev/null
 fi
 
+# Only Myskef's own Windows programs count. Other Wine apps on the Mac (Whisky,
+# CrossOver, Heroic…) run their own Wine, often with their own Steam; Myskef
+# must not mistake theirs for its own, nor stop them.
+# Every program in Myskef's Wine inherits WINEPREFIX=<Myskef's bottle>, and its
+# wineserver runs from Myskef's folder, so both can be told apart. If this Mac's
+# ps can't show the environment, everything counts (the old behaviour).
+own_wineserver() {   # is Myskef's own Wine running?
+    ps -axww -o command= 2>/dev/null | grep -F -- "$SUPPORT/" | grep -q '/wineserver'
+}
+own_pids() {         # process ids of Myskef's own programs
+    if [ -z "${PS_ENV_OK:-}" ]; then
+        if ps -Eww -o command= -p $$ 2>/dev/null | grep -q 'HOME='; then PS_ENV_OK=1; else PS_ENV_OK=0; fi
+    fi
+    if [ "$PS_ENV_OK" = 1 ]; then
+        ps -axEww -o pid=,command= 2>/dev/null | grep -F -- "$SUPPORT/" | awk '{ print $1 }'
+    else
+        ps -ax -o pid= 2>/dev/null | awk '{ print $1 }'
+    fi
+}
+own_procs() {        # their command lines ("<pid> <command>" with -p)
+    local pids; pids=$(own_pids | grep -v "^$$\$" | paste -sd, -)
+    [ -n "$pids" ] || return 0
+    if [ "${1:-}" = "-p" ]; then ps -ww -o pid=,command= -p "$pids" 2>/dev/null
+    else ps -ww -o command= -p "$pids" 2>/dev/null; fi
+}
+own_running() {      # own_running <regex>: is one of Myskef's programs matching it running?
+    own_procs | grep -v -e 'myskef-core\.sh' -e 'myskef-epic\.sh' | grep -qiE -- "$1"
+}
+
 # Run as "myskef-core.sh <command> [args]" for Myskef's window (output goes to
 # the window and the log, no dialogs), or "myskef-core.sh menu" for the
 # classic dialog menu.
 MODE="${1:-menu}"
 if [ "$MODE" = "running" ]; then   # polled by the window: quick, and not logged
-    pgrep -x wineserver >/dev/null 2>&1 && echo "running=yes" || echo "running=no"
+    own_wineserver && echo "running=yes" || echo "running=no"
     set +o pipefail   # grep -q may stop reading early; that isn't a failure here
     # With a game's folder name: is the game itself running (not just Steam)?
     # Wine processes show their program path, e.g. C:\...\common\Raft\Raft.exe
@@ -697,7 +726,7 @@ A Terminal window will open. The first time, it asks you to log in to Epic in yo
 disable_epic_autostart() {
     local reg="$BOTTLE/user.reg"
     [ -f "$reg" ] && grep -q 'EpicGamesLauncher.exe' "$reg" || return 0
-    if pgrep -x wineserver >/dev/null 2>&1; then
+    if own_wineserver; then
         "$WINE" reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v EpicGamesLauncher /f 2>/dev/null
         return 0
     fi
@@ -761,12 +790,15 @@ launch_detached() { # launch_detached <args...>
 # While Wine is running, stop any of its workers that run for 3+ minutes.
 start_ngen_guard() {
     pgrep -f "myskef-ngen-guard" >/dev/null 2>&1 && return
-    nohup /bin/bash -c '
+    # (only Myskef's own: other Wine apps' pre-compilers are left alone)
+    nohup /bin/bash -c "$(declare -f own_wineserver own_pids own_procs)
+        SUPPORT=$(printf '%q' "$SUPPORT")"'
         # myskef-ngen-guard
         sleep 10
-        while pgrep -x wineserver >/dev/null 2>&1; do
-            ps -axo pid=,etime=,command= | grep -E "ngen\.exe|mscorsvw\.exe" | grep -v grep |
-            while read -r pid et cmd; do
+        while own_wineserver; do
+            own_procs -p | grep -E "ngen\.exe|mscorsvw\.exe" |
+            while read -r pid cmd; do
+                et=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d " ")
                 case "$et" in 0[3-9]:*|[1-5][0-9]:*|*:*:*|*-*)
                     echo "$(date) myskef: stopped stuck .NET pre-compiler $pid ($et)"; kill "$pid" ;;
                 esac
@@ -877,7 +909,7 @@ cli_status() {
     [ "$(get_config CLOSE_STEAM)" = "off" ] && echo "close_steam=off" || echo "close_steam=on"
     [ -n "$(gptk_wine)" ] && echo "d3dmetal=yes" || echo "d3dmetal=no"
     [ "$(get_config VSYNC)" = "off" ] && echo "vsync=off" || echo "vsync=game"
-    pgrep -x wineserver >/dev/null 2>&1 && echo "running=yes" || echo "running=no"
+    own_wineserver && echo "running=yes" || echo "running=no"
     epic_exe >/dev/null 2>&1 && echo "epic_launcher=yes" || echo "epic_launcher=no"
     [ -x "$SUPPORT/legendary/legendary" ] && echo "legendary=yes" || echo "legendary=no"
     echo "support=$SUPPORT"
@@ -886,7 +918,7 @@ cli_status() {
     echo "games_dir=$BOTTLE/drive_c/Games"
     if [ -f "$STEAM_EXE" ]; then echo "steam=yes"; else echo "steam=no"; fi
     [ "$(get_config STEAM_RENDER)" = "software" ] && echo "steam_render=software" || echo "steam_render=gpu"
-    pgrep -f 'steam\.exe' >/dev/null 2>&1 && echo "steam_running=yes" || echo "steam_running=no"
+    own_running 'steam\.exe' && echo "steam_running=yes" || echo "steam_running=no"
     if [ -x "$SUPPORT/legendary/legendary" ] && find_wine; then
         run_epic whoami
         run_epic installed
@@ -911,9 +943,9 @@ unity_quiet_args() {  # unity_quiet_args <game folder> <launch options>
 # so it is closed before an Epic game starts (unless Steam is running something).
 close_idle_steam() {
     [ "$(get_config CLOSE_STEAM)" = "off" ] && return 0
-    pgrep -f 'steam\.exe' >/dev/null 2>&1 || return 0
+    own_running 'steam\.exe' || return 0
     local others
-    others=$(ps -axo command= | grep -iE '[a-z0-9_)]\.exe' |
+    others=$(own_procs | grep -iE '[a-z0-9_)]\.exe' |
         grep -viE 'steam(webhelper|service|errorreporter)?\.exe|gameoverlayui|services\.exe|explorer\.exe|winedevice|plugplay|svchost|rpcss|conhost|start\.exe|tabtip|rundll32|wineboot|winemenubuilder|grep')
     if [ -n "$others" ]; then
         echo "Steam is busy (something else is running in it); leaving it open"
@@ -1048,7 +1080,7 @@ cli_lag_check() {  # cli_lag_check <game folder name> <game key>
         echo "ERROR: The game doesn't seem to be running. Start it, then run the lag check while you play."
         return 1
     fi
-    wpids=$(pgrep -x wineserver | tr '\n' ' ')
+    wpids=$(ps -axww -o pid=,command= | grep -F -- "$SUPPORT/" | awk '/\/wineserver/ { printf "%s ", $1 }')
     others=$(printf '%s\n' "$snap" | awk -v g="$gpid" 'tolower($0) ~ /\.exe/ && $1 != g { printf "%s ", $1 }')
     find_wine >/dev/null 2>&1
     echo "lag check: game pid $gpid ($(ps -o command= -p "$gpid" | cut -c1-120))"
@@ -1465,17 +1497,17 @@ cli_steam_open() {  # cli_steam_open [extra steam.exe arguments…]
         unset MYSKEF_CEF_EXTRA
     fi
     # new Steam settings only apply to a fresh Steam, so close a running one
-    if { [ "$STEAM_TWEAKED" = 1 ] || [ "${STEAM_RESTART:-0}" = 1 ]; } && pgrep -f 'steam\.exe' >/dev/null 2>&1; then
+    if { [ "$STEAM_TWEAKED" = 1 ] || [ "${STEAM_RESTART:-0}" = 1 ]; } && own_running 'steam\.exe'; then
         echo "STATUS: Restarting Steam with the new settings…"
         "$WINESERVER" -k 2>/dev/null; sleep 2
     fi
     # Steam's own window only works on DXVK, whatever the games use.
     # A Steam left running on the DXMT engine (Myskef 2.5.0) is restarted.
-    if ps -axo command= | grep -i 'steam\.exe' | grep -v grep | grep -q 'engine-dxmt'; then
+    if own_procs | grep -i 'steam\.exe' | grep -q 'engine-dxmt'; then
         echo "STATUS: Restarting Steam on DXVK…"
         "$WINESERVER" -k 2>/dev/null; wait_wineserver 2>/dev/null; sleep 1
     fi
-    if ps -axo command= | grep -i 'steam\.exe' | grep -v grep | grep -q 'engine-gptk'; then
+    if own_procs | grep -i 'steam\.exe' | grep -q 'engine-gptk'; then
         echo "STATUS: Closing the D3DMetal Steam…"; stop_gptk; sleep 2
     fi
     use_graphics dxvk || return 1
@@ -1491,7 +1523,7 @@ cli_steam_play_d3dmetal() {  # cli_steam_play_d3dmetal <appid>
     ensure_ready || return 1
     main_apps="$STEAM_DIR/steamapps"
     [ -d "$main_apps" ] || { echo "ERROR: Install the game with Steam first."; return 1; }
-    if pgrep -f 'steam\.exe' >/dev/null 2>&1 && ! ps -axo command= | grep -i 'steam\.exe' | grep -v grep | grep -q 'engine-gptk'; then
+    if own_running 'steam\.exe' && ! own_procs | grep -i 'steam\.exe' | grep -q 'engine-gptk'; then
         echo "STATUS: Closing the regular Steam…"
         setup_env; "$WINESERVER" -k 2>/dev/null; wait_wineserver 20 2>/dev/null; sleep 1
     fi
@@ -1521,10 +1553,10 @@ cli_steam_play_d3dmetal() {  # cli_steam_play_d3dmetal <appid>
         echo "ERROR: Couldn't find this game's program file. Open the game's ⋯ → Game settings… and choose DXVK, then Steam starts it itself."
         return 1
     fi
-    if ! ps -axo command= | grep -i 'steam\.exe' | grep -v grep | grep -q 'engine-gptk'; then
+    if ! own_procs | grep -i 'steam\.exe' | grep -q 'engine-gptk'; then
         echo "STATUS: Starting Steam for D3DMetal… (the first time, sign in in the window that opens)"
         (cd "$STEAM_DIR" && launch_detached "$STEAM_EXE" -silent)
-        for i in $(seq 1 120); do pgrep -f 'steamwebhelper' >/dev/null 2>&1 && break; sleep 1; done
+        for i in $(seq 1 120); do own_running 'steamwebhelper' && break; sleep 1; done
         sleep 12
     fi
     gdir=$(dirname "$exe")
@@ -1585,10 +1617,10 @@ cli_steam_play() {  # cli_steam_play <appid>
         return 1
     fi
     echo "game program: $exe"
-    if ! pgrep -f 'steam\.exe' >/dev/null 2>&1; then
+    if ! own_running 'steam\.exe'; then
         cli_steam_open -silent || return 1
         echo "STATUS: Waiting for Steam to start…"
-        for i in $(seq 1 90); do pgrep -f 'steamwebhelper' >/dev/null 2>&1 && break; sleep 1; done
+        for i in $(seq 1 90); do own_running 'steamwebhelper' && break; sleep 1; done
         sleep 12
     fi
     dir=$(dirname "$exe")

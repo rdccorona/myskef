@@ -47,8 +47,66 @@ end run
 APPLESCRIPT
 }
 
+tell() {  # tell "message": a dialog with just OK
+    osascript - "$1" <<'APPLESCRIPT' >/dev/null 2>&1
+on run argv
+    try
+        display dialog (item 1 of argv) with title "Myskef" buttons {"OK"} default button "OK" with icon note
+    end try
+end run
+APPLESCRIPT
+}
+
 [ "${MYSKEF_CLASSIC:-0}" = 1 ] && classic
 [ -f "$SRC" ] || classic
+
+# The window needs macOS 13 or newer; older Macs get the classic menu, which
+# does the same with simple dialogs (instead of a window that closes at once).
+os_major=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
+if [ -n "$os_major" ] && [ "$os_major" -lt 13 ] 2>/dev/null; then
+    if [ ! -f "$SUPPORT/.old-macos-told" ]; then
+        tell "Myskef's window needs macOS 13 (Ventura) or newer, and this Mac has macOS $(sw_vers -productVersion). Myskef opens its classic menu instead: it does the same things with simple dialogs."
+        touch "$SUPPORT/.old-macos-told"
+    fi
+    classic
+fi
+
+# If the window crashed, macOS wrote a report. Keep a copy in Myskef's logs
+# (so it can be sent to whoever helps), and tell the window to mention it.
+# If it crashed right after opening twice in a row, offer the classic menu.
+STARTED="$SUPPORT/.window-started"
+save_window_crashes() {
+    local d="$HOME/Library/Logs/DiagnosticReports" f newest="" n=0
+    [ -d "$d" ] && [ -f "$STARTED" ] || return 0   # (first start: nothing to compare with)
+    for f in "$d"/MyskefUI*.ips "$d"/MyskefUI*.crash; do
+        [ -f "$f" ] || continue
+        [ "$f" -nt "$STARTED" ] || continue
+        cp -f "$f" "$LOGS/window-crash-$(basename "$f")" 2>/dev/null || continue
+        n=$((n + 1)); newest="$f"
+    done
+    # keep the 3 newest copies
+    ls -t "$LOGS"/window-crash-* 2>/dev/null | tail -n +4 | while read -r f; do rm -f "$f"; done
+    [ "$n" -gt 0 ] || { rm -f "$SUPPORT/.window-startup-crashes"; return 0; }
+    echo "$(date) the window crashed last time; report saved as logs/window-crash-$(basename "$newest")" >> "$LOGS/myskef.log"
+    touch "$LOGS/.window-crashed"
+    # crashed within 20 s of opening?
+    local started crashed count
+    started=$(stat -f %m "$STARTED" 2>/dev/null || echo 0)
+    crashed=$(stat -f %m "$newest" 2>/dev/null || echo 0)
+    if [ $((crashed - started)) -le 20 ]; then
+        count=$(( $(cat "$SUPPORT/.window-startup-crashes" 2>/dev/null || echo 0) + 1 ))
+        echo "$count" > "$SUPPORT/.window-startup-crashes"
+        if [ "$count" -ge 2 ]; then
+            answer=$(ask "Myskef's window closed right after opening, $count times in a row. A crash report was saved in Myskef's logs folder (window-crash-…): send it to whoever helps you with Myskef.
+
+You can try the window again, or use the classic menu, which does the same things with simple dialogs." "Classic menu" "Try again")
+            [ "$answer" = "Classic menu" ] && classic
+        fi
+    else
+        rm -f "$SUPPORT/.window-startup-crashes"
+    fi
+}
+save_window_crashes
 
 hash="$(uname -m)-$(shasum -a 256 "$SRC" | cut -c1-16)"
 
@@ -58,7 +116,7 @@ if [ -w "$APP/MacOS" ]; then BIN="$APP/MacOS/MyskefUI"; else BIN="$SUPPORT/ui/My
 # The .hash file lists one line per processor type the window was built for
 # (releases built by GitHub contain both Apple silicon and Intel).
 if [ -x "$BIN" ] && grep -qxF "$hash" "$BIN.hash" 2>/dev/null; then
-    exec "$BIN"
+    touch "$STARTED"; exec "$BIN"
 fi
 
 # ---- first launch (or a new version): build the window
@@ -86,7 +144,7 @@ if xcrun swiftc -swift-version 5 -O -parse-as-library \
     mv -f "$tmp" "$BIN"
     echo "$hash" > "$BIN.hash"
     echo "=== OK ===" >> "$BUILD_LOG"
-    exec "$BIN"
+    touch "$STARTED"; exec "$BIN"
 fi
 
 rm -f "$tmp"

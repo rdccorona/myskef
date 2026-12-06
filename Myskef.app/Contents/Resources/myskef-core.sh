@@ -15,10 +15,19 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.13.4"
+APP_VERSION="2.13.5"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
+# Wine settings from outside Myskef (a shell profile, "launchctl setenv", another
+# Wine app's how-to) must not leak in: they could point Myskef at someone else's
+# bottle or change how games run. Myskef sets up its own; by default everything
+# it starts or stops is in its own bottle.
+for _v in $(compgen -e); do
+    case "$_v" in WINE*|DXVK_*|DXMT_*|MVK_*|MTL_HUD*|D3DM_*|CX_*) unset "$_v" ;; esac
+done
+unset _v
+export WINEPREFIX="$BOTTLE"
 LOG_DIR="$SUPPORT/logs"
 LOG="$LOG_DIR/myskef.log"
 CONFIG="$SUPPORT/config"
@@ -1149,15 +1158,45 @@ cli_set() {  # cli_set KEY VALUE
 
 UPLOADS_DIR="$BOTTLE/drive_c/Myskef Uploads"
 
-cli_run() {  # cli_run [--copy] /path/to/program(.exe .msi .bat .cmd .lnk)
-    local copy=0 f
-    [ "${1:-}" = "--copy" ] && { copy=1; shift; }
+# A program inside another Wine app's bottle (Whisky, CrossOver…) was installed
+# with that app's Wine: its Steam, .NET, Visual C++ and settings live there, not
+# in Myskef's bottle, so started from Myskef it usually closes or crashes.
+# Prints that app's name, or nothing for anything else.
+foreign_bottle_app() {  # foreign_bottle_app <path>
+    case "$1" in "$SUPPORT/"*) return 0 ;; esac
+    case "$1" in */drive_c/*) ;; *) return 0 ;; esac
+    case "$1" in
+        *com.isaacmarovitz.Whisky*|*/Whisky/*)                 echo "Whisky" ;;
+        *CrossOver/Bottles/*)                                  echo "CrossOver" ;;
+        *[Hh]eroic*)                                           echo "Heroic" ;;
+        *Sikarugir*|*Kegworks*|*Wineskin*|*.app/Contents/*)    echo "a Wine wrapper app" ;;
+        *)                                                     echo "another Wine app" ;;
+    esac
+}
+
+cli_run() {  # cli_run [--copy] [--anyway] /path/to/program(.exe .msi .bat .cmd .lnk)
+    local copy=0 anyway=0 f other
+    while :; do
+        case "${1:-}" in
+            --copy)   copy=1; shift ;;
+            --anyway) anyway=1; shift ;;
+            *) break ;;
+        esac
+    done
     f="${1:-}"
     [ -n "$f" ] && [ -f "$f" ] || { echo "ERROR: Couldn't find “$(basename "${f:-file}")”. It may have been moved or deleted."; return 1; }
     case "$(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]')" in
         exe|msi|bat|cmd|lnk) ;;
         *) echo "ERROR: “$(basename "$f")” isn't a Windows program. Myskef runs .exe, .msi and .bat files."; return 1 ;;
     esac
+    other=$(foreign_bottle_app "$f")
+    if [ -n "$other" ] && [ "$anyway" = 0 ]; then
+        echo "FOREIGN_BOTTLE=$other"
+        case "$f" in */[Ss]team[Aa]pps/common/*) echo "FOREIGN_STEAM=1" ;; esac
+        echo "ERROR: “$(basename "$f")” is installed in $other, not in Myskef."
+        return 1
+    fi
+    [ -n "$other" ] && echo "$(date) running $f from $other's bottle anyway" >> "$LOG"
     ensure_ready || return 1
     ensure_graphics || return 1
     if [ "$copy" = 1 ]; then

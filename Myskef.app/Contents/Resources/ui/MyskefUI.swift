@@ -330,12 +330,21 @@ final class Myskef: ObservableObject, @unchecked Sendable {
     var steamInstalled: Bool { status["steam"] == "yes" }
     /// Everything that can be played: Epic games plus installed Steam games.
     var libraryGames: [Game] {
-        (installed + steamGames).sorted { $0.title.lowercased() < $1.title.lowercased() }
+        var seen = Set<String>()   // a game listed twice would confuse the window's lists
+        return (installed + steamGames).filter { seen.insert($0.id).inserted }
+            .sorted { $0.title.lowercased() < $1.title.lowercased() }
     }
 
     init() {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.pollRunning()
+        }
+        // the window crashed last time (the launcher saved macOS's report)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            let marker = NSHomeDirectory() + "/Library/Application Support/Myskef/logs/.window-crashed"
+            guard FileManager.default.fileExists(atPath: marker) else { return }
+            try? FileManager.default.removeItem(atPath: marker)
+            self?.alert = "Myskef closed unexpectedly last time. Sorry about that! macOS's crash report was saved in Myskef's logs folder (a file starting with “window-crash”). Send it to whoever helps you with Myskef so it can be fixed."
         }
         // look for a newer Myskef once, shortly after opening (no repeated checks)
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.autoCheckForUpdates() }
@@ -352,7 +361,7 @@ final class Myskef: ObservableObject, @unchecked Sendable {
 
     static let runnableExtensions: Set<String> = ["exe", "msi", "bat", "cmd", "lnk"]
 
-    func runProgram(_ url: URL, copy: Bool = false) {
+    func runProgram(_ url: URL, copy: Bool = false, anyway: Bool = false) {
         let ext = url.pathExtension.lowercased()
         guard Myskef.runnableExtensions.contains(ext) else {
             alert = "“\(url.lastPathComponent)” isn't a Windows program. Myskef can run files ending in .exe, .msi or .bat."
@@ -360,8 +369,10 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         }
         var args = ["run"]
         if copy && ext != "lnk" { args.append("--copy") }
+        if anyway { args.append("--anyway") }
         args.append(url.path)
         var ranPath = url.path
+        var otherApp = "", steamGame = false
         let name = url.deletingPathExtension().lastPathComponent
         job(ext == "msi" ? "Installing \(name)" : "Starting \(name)", args, onSuccess: { [weak self] in
             guard let self = self else { return }
@@ -370,8 +381,32 @@ final class Myskef: ObservableObject, @unchecked Sendable {
             self.loadPrograms()
         }, onLine: { l in
             if l.hasPrefix("PROGRAM_PATH=") { ranPath = String(l.dropFirst(13)) }
+            else if l.hasPrefix("FOREIGN_BOTTLE=") { otherApp = String(l.dropFirst(15)) }
+            else if l == "FOREIGN_STEAM=1" { steamGame = true }
+        }, onFailure: { [weak self] why in
+            guard let self = self else { return }
+            if otherApp.isEmpty { self.alert = why; return }
+            self.task = nil
+            self.foreignRun = ForeignRun(url: url, copy: copy, app: otherApp, steam: steamGame)
         })
     }
+
+    /// A program found inside another Wine app's bottle (Whisky, CrossOver…).
+    struct ForeignRun: Identifiable {
+        let id = UUID()
+        let url: URL
+        let copy: Bool
+        let app: String
+        let steam: Bool
+        var message: String {
+            let name = url.lastPathComponent
+            if steam {
+                return "“\(name)” is a Steam game installed in \(app). It needs Steam running in the same Wine, and \(app)'s Steam isn't Myskef's, so started from here it closes or crashes.\n\nTo play it in Myskef: open Steam in Myskef, sign in and install the game there. Or keep playing it in \(app)."
+            }
+            return "“\(name)” is installed in \(app). It was set up with \(app)'s Wine: the things it needs (like .NET, Visual C++ or a launcher) are there, not in Myskef, so started from here it often crashes. macOS may also ask whether Myskef may use \(app)'s files.\n\nFor best results, install it again in Myskef. Or keep playing it in \(app)."
+        }
+    }
+    @Published var foreignRun: ForeignRun? = nil
 
     // MARK: Updates
 
@@ -463,7 +498,9 @@ final class Myskef: ObservableObject, @unchecked Sendable {
         var list: [WinProgram] = []
         core(["programs"], line: { l in
             let f = l.components(separatedBy: "\t")
-            if f.count >= 3 && f[0] == "PROGRAM" { list.append(WinProgram(name: f[1], path: f[2])) }
+            if f.count >= 3 && f[0] == "PROGRAM" && !list.contains(where: { $0.path == f[2] }) {
+                list.append(WinProgram(name: f[1], path: f[2]))
+            }
         }, done: { [weak self] _ in
             self?.programs = list.sorted { $0.name.lowercased() < $1.name.lowercased() }
         })
@@ -1339,6 +1376,13 @@ struct ContentView: View {
         .sheet(isPresented: $model.showLogin) { LoginSheet().environmentObject(model) }
         .sheet(isPresented: $model.showLog) { LogSheet().environmentObject(model) }
         .sheet(item: $model.settingsGame) { g in GameSettingsSheet(game: g).environmentObject(model) }
+        .background(   // a second alert, on its own view so both work
+            Color.clear.alert(item: $model.foreignRun) { fr in
+                Alert(title: Text("This is \(fr.app)'s program"), message: Text(fr.message),
+                      primaryButton: .default(Text("Run anyway")) { model.runProgram(fr.url, copy: fr.copy, anyway: true) },
+                      secondaryButton: .cancel(Text("Cancel")))
+            }
+        )
         .alert("Myskef", isPresented: Binding(get: { model.alert != nil },
                                                set: { if !$0 { model.alert = nil } })) {
             Button("OK", role: .cancel) { }
@@ -2101,7 +2145,8 @@ struct SteamLibraryList: View {
 
     var rows: [Game] {
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        let all = model.steamLibrary
+        var seen = Set<String>()
+        let all = model.steamLibrary.filter { seen.insert($0.id).inserted }
         return q.isEmpty ? all : all.filter { $0.title.lowercased().contains(q) }
     }
 

@@ -48,7 +48,7 @@ clear_stuck_legendary() {  # clear_stuck_legendary [min_seconds]
     local pids min="${1:-0}" what="status|list|list-installed|auth|info|-V"
     [ "$min" -gt 0 ] && what="status|auth|info|-V"
     pids=$(pgrep -f "legendary-config|$LGD_DIR/legendary" 2>/dev/null | while read -r p; do
-        ps -o command= -p "$p" 2>/dev/null | grep -qE "legendary(\.py)? +(-y +)?($what)( |$)" || continue
+        ps -ww -o command= -p "$p" 2>/dev/null | grep -qE "legendary(\.py)? +(-y +)?($what)( |$)" || continue
         age=$(ps -o etime= -p "$p" 2>/dev/null | awk '{ n = split($1, a, /[-:]/); s = 0; m = 1
               for (i = n; i >= 1; i--) { s += a[i] * m; m = (m == 1 ? 60 : (m == 60 ? 3600 : 86400)) } print s }')
         [ "${age:-0}" -ge "$min" ] && echo "$p"

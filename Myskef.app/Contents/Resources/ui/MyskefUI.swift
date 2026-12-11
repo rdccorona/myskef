@@ -323,6 +323,7 @@ final class Myskef: ObservableObject, @unchecked Sendable {
     private var imageCache: [String: URL?] = [:]
     private var afterLogin: (() -> Void)? = nil
     private var pollTimer: Timer? = nil
+    private var idleTicks = 0
 
     var busy: Bool { if let t = task { return !t.finished } else { return false } }
     var engineOK: Bool { status["engine_ok"] == "yes" }
@@ -337,8 +338,15 @@ final class Myskef: ObservableObject, @unchecked Sendable {
 
     init() {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.pollRunning()
+            guard let self = self else { return }
+            // Nothing running and nothing starting: checking every 15 s is plenty
+            // (each check starts a small helper process).
+            self.idleTicks += 1
+            let idle = !self.gameRunning && self.playStates.isEmpty && !self.busy
+            if idle && self.idleTicks % 3 != 0 { return }
+            self.pollRunning()
         }
+        pollTimer?.tolerance = 1   // lets macOS group these wake-ups with others (saves energy)
         // the window crashed last time (the launcher saved macOS's report)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             let marker = NSHomeDirectory() + "/Library/Application Support/Myskef/logs/.window-crashed"
@@ -532,15 +540,19 @@ final class Myskef: ObservableObject, @unchecked Sendable {
                 }
             }
         }
+        let ended = DispatchSemaphore(value: 0)   // signalled when the output has really ended
         handle.readabilityHandler = { h in
             let d = h.availableData
-            if d.isEmpty { h.readabilityHandler = nil; return }
+            if d.isEmpty { h.readabilityHandler = nil; ended.signal(); return }
             deliver(reader.feed(d))
         }
         p.terminationHandler = { proc in
             let code = proc.terminationStatus
-            // give the last output a moment to arrive, then finish
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) {
+            // The helper's last lines can arrive a moment after it ends (they pass
+            // through a copy into the log). Wait for the end of the output, but at
+            // most 1.5 s: Wine's server, if the helper started it, keeps it open.
+            DispatchQueue.global().async {
+                _ = ended.wait(timeout: .now() + 1.5)
                 handle.readabilityHandler = nil
                 deliver(reader.finish())
                 DispatchQueue.main.async { done?(code) }
@@ -705,7 +717,7 @@ final class Myskef: ObservableObject, @unchecked Sendable {
             let gameAlive = out.contains("game=yes") ? true : (out.contains("game=no") ? false : running)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.updatePlayStates(running: gameAlive)
+                self.updatePlayStates(running: gameAlive, anyWine: running)
                 self.updateHealth(running: running)
                 if self.gameRunning != running {
                     let stopped = self.gameRunning && !running
@@ -872,9 +884,11 @@ final class Myskef: ObservableObject, @unchecked Sendable {
     }
 
     /// Moves games along Opening → Running → closed, from the "is anything running?" check.
-    private func updatePlayStates(running: Bool) {
+    private func updatePlayStates(running trackedAlive: Bool, anyWine: Bool) {
         let now = Date()
         for (id, st) in playStates {
+            // the game check is about the game started last; for any other, Wine running is all we know
+            let running = id == trackedGame?.id ? trackedAlive : anyWine
             switch st {
             case .opening:
                 if running {

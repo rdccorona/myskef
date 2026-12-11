@@ -15,7 +15,7 @@ if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ] && [ -z "${MYSKE
 fi
 
 APP_NAME="Myskef"
-APP_VERSION="2.13.5"
+APP_VERSION="2.13.6"
 SUPPORT="$HOME/Library/Application Support/Myskef"
 ENGINE_DIR="$SUPPORT/engine"
 BOTTLE="$SUPPORT/bottles/default"
@@ -82,7 +82,7 @@ if [ "$MODE" = "running" ]; then   # polled by the window: quick, and not logged
     if [ -n "${2:-}" ]; then
         f=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
         # snapshot first, then match in bash: a grep given the name would find itself
-        procs=$(ps -axo command= | grep -v 'myskef-core.sh' | tr '[:upper:]' '[:lower:]')
+        procs=$(ps -axww -o command= | grep -v 'myskef-core.sh' | tr '[:upper:]' '[:lower:]')
         case "$procs" in
             *"\\$f\\"*|*"/$f/"*) echo "game=yes" ;;
             *) echo "game=no" ;;
@@ -91,12 +91,19 @@ if [ "$MODE" = "running" ]; then   # polled by the window: quick, and not logged
     exit 0
 fi
 if [ "$MODE" = "menu" ]; then HEADLESS=0; else HEADLESS=1; fi
-if [ "$HEADLESS" = 1 ]; then
+# Quick lookups the window makes all the time (each refresh, each list) only
+# log their problems; everything else is logged in full, as before.
+QUIET=0
+case "$MODE" in status|programs|steam-games|steam-owned|update-check) QUIET=1 ;; esac
+[ "$MODE" = epic ] && case "${2:-}" in whoami|installed|owned|logged-in) QUIET=1 ;; esac
+if [ "$HEADLESS" = 1 ] && [ "$QUIET" = 1 ]; then
+    exec > >(tee >(awk -v p="$(date '+%Y-%m-%d %H:%M:%S') $MODE: " '/^ERROR/ { print p $0; fflush() }' >>"$LOG" 2>/dev/null)) 2>>"$LOG"
+elif [ "$HEADLESS" = 1 ]; then
     exec > >(tee -a "$LOG") 2>&1
 else
     exec >>"$LOG" 2>&1
 fi
-echo "===== $APP_NAME $APP_VERSION: $MODE ${2:-} $(date) ====="
+[ "$QUIET" = 1 ] || echo "===== $APP_NAME $APP_VERSION: $MODE ${2:-} $(date) ====="
 
 # --------------------------------------------------------------- UI helpers
 # Text is passed to AppleScript as an argument, so quotes in messages are safe.
@@ -223,7 +230,11 @@ perf_env() {
     unset DXVK_HUD
     if [ "$(get_config FPS_HUD)" = "on" ]; then export MTL_HUD_ENABLED=1; else unset MTL_HUD_ENABLED; fi
     local cap; cap=$(get_config FPS_CAP)
-    case "$cap" in 30|60) export DXVK_FRAME_RATE="$cap" ;; *) unset DXVK_FRAME_RATE ;; esac
+    # the cap works with DXVK and with DXMT (DXMT paces frames itself, even with VSync off)
+    case "$cap" in
+        30|60) export DXVK_FRAME_RATE="$cap" DXMT_CONFIG="d3d11.preferredMaxFrameRate=$cap;d3d12.preferredMaxFrameRate=$cap" ;;
+        *)     unset DXVK_FRAME_RATE DXMT_CONFIG ;;
+    esac
     # Input delay (DXVK): by default a game may queue up to 3 frames ahead of
     # the GPU, and each queued frame is delay between your click and the screen.
     local conf="$SUPPORT/dxvk.conf"
@@ -243,7 +254,7 @@ perf_env() {
             echo "dxgi.syncInterval = 0"
             echo "d3d9.presentInterval = 0"
         fi
-    } > "$conf"
+    } > "$conf.$$" && mv -f "$conf.$$" "$conf"   # all at once: a game starting now never reads half a file
     export DXVK_CONFIG_FILE="$conf"
     # Keep DXVK's shader cache in one writable place: a game folder that can't be
     # written to would otherwise mean recompiling every shader each session (stutter).
@@ -1080,7 +1091,7 @@ cli_lag_check() {  # cli_lag_check <game folder name> <game key>
     local folder key f snap gpid wpids others
     folder=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]'); key="${2:-}"
     set +o pipefail
-    snap=$(ps -axo pid=,time=,command= | grep -v 'myskef-core.sh')
+    snap=$(ps -axww -o pid=,time=,command= | grep -v 'myskef-core.sh')
     # the game: the Windows program in the game's folder that has used the most processor time
     gpid=$(printf '%s\n' "$snap" | awk -v f="$folder" '{ c=tolower($0) }
         f != "" && (index(c, "\\" f "\\") || index(c, "/" f "/")) && c ~ /\.exe/ { print $1, $2 }' |
@@ -1092,8 +1103,8 @@ cli_lag_check() {  # cli_lag_check <game folder name> <game key>
     wpids=$(ps -axww -o pid=,command= | grep -F -- "$SUPPORT/" | awk '/\/wineserver/ { printf "%s ", $1 }')
     others=$(printf '%s\n' "$snap" | awk -v g="$gpid" 'tolower($0) ~ /\.exe/ && $1 != g { printf "%s ", $1 }')
     find_wine >/dev/null 2>&1
-    echo "lag check: game pid $gpid ($(ps -o command= -p "$gpid" | cut -c1-120))"
-    echo "lag check: Wine $(engine_version) · graphics $(game_gfx "$key") · display $(get_config "GAME_${key}_DISPLAY") · fps cap $(get_config FPS_CAP) · input delay $(get_config LOW_LATENCY) · $(sysctl -n hw.model 2>/dev/null) · macOS $(sw_vers -productVersion 2>/dev/null)"
+    echo "lag check: game pid $gpid ($(ps -ww -o command= -p "$gpid" | cut -c1-120))"
+    echo "lag check: Wine $(engine_version) · graphics $(game_gfx "$key")$( [ -f "$DXMT_DIR/.dxmt" ] && echo " (DXMT file $(cat "$DXMT_DIR/.dxmt"))") · display $(get_config "GAME_${key}_DISPLAY") · fps cap $(get_config FPS_CAP) · input delay $(get_config LOW_LATENCY) · $(sysctl -n hw.model 2>/dev/null) · macOS $(sw_vers -productVersion 2>/dev/null)"
     echo "STATUS: Lag check: click into the game now. It starts in 6 seconds."
     say "Lag check. Click into the game." 2>/dev/null &
     sleep 6

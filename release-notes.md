@@ -1,5 +1,8 @@
-- **Games from Whisky or CrossOver:** opening a program that's installed in another Wine app (for example a game in Whisky's Steam) now explains first that it was set up with that app's Wine and Steam and will probably crash here, and how to play it in Myskef instead. You can still run it anyway.
-- **Wine settings from outside are ignored:** settings made for every app on the Mac (for example from a Whisky guide) can no longer point Myskef at another bottle or change how its games run. Closing Wine in Myskef only ever closes Myskef's own.
-- **If Myskef's window crashes,** macOS's crash report is now saved in Myskef's logs folder and Myskef tells you next time. If the window closes right after opening twice in a row, Myskef offers its classic menu.
-- **Macs older than macOS 13** now open the classic menu instead of a window that closes straight away.
-- The game lists ignore duplicate entries, which could confuse the window.
+- **Games no longer look closed while they're running:** macOS cuts the process list at 79 characters when Myskef reads it, so a game with a long install path could be marked as closed. The Epic helper's "stuck download" check had the same problem. Myskef now always reads the full list.
+- **FPS cap now works with DXMT too** (before, it only worked with DXVK).
+- **A quieter log:** the quick lookups the window makes all the time no longer copy their whole output into myskef.log (only problems are logged), so the activity log shows what matters and the log file grows much slower.
+- **Fewer background checks:** when nothing is running, Myskef checks for running games every 15 seconds instead of every 5 (still every 5 while a game starts or runs).
+- **No more lost messages:** the window now waits for the end of the helper's output instead of a fixed 0.4 s, so a final error or result is never cut off when the Mac is busy.
+- **Play buttons with two games:** starting a second game could wrongly mark the first one as closed.
+- The Performance settings file is now written all at once, so a game starting at that moment never reads half of it.
+- Myskef's status now shows which DXMT version you have.
